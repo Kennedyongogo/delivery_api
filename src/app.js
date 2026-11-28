@@ -122,82 +122,86 @@ app.use("/api/public", publicRoutes);
 console.log("✅ /api/public route registered");
 app.use("/api/rotejo", rotejoRoutes);
 console.log("✅ /api/rotejo route registered");
+app.use("/api/analytics", require("./routes/analyticsRoutes"));
+console.log("✅ /api/analytics route registered");
 
-// Forgot password endpoint
+// Forgot password: email a temporary password so the customer can sign in again.
 app.post("/api/auth/forgot", async (req, res) => {
   try {
-    const { Email } = req.body;
+    const email = String(req.body.email || req.body.Email || "")
+      .trim()
+      .toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ success: false, message: "Enter a valid email address." });
+    }
 
-    if (!Email) {
-      return res.status(400).json({
-        success: false,
-        error: "Email is required",
+    const user = await User.findOne({ where: { email } });
+    // Same reply whether the account exists or not, so emails can't be probed.
+    if (!user || !user.is_active) {
+      return res.status(200).json({
+        success: true,
+        message: "If an account exists for that email, a new password is on its way.",
       });
     }
 
-    const user = await User.findOne({ where: { email: Email } });
-    if (!user) {
-      return res.status(404).json({
-        success: false,
-        error: "No account found with this email address",
-      });
-    }
+    const newPassword = `Kabi${Math.floor(100000 + Math.random() * 900000)}`;
+    const previousHash = user.password;
+    await user.update({ password: await bcrypt.hash(newPassword, 10) });
 
-    // Generate a new random password (8 characters)
-    const newPassword = Math.random().toString(36).slice(-8);
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
+    const smtpUser = process.env.SMTP_USER || "ongogokennedy89@gmail.com";
+    const smtpPass = process.env.SMTP_PASS || "mnfj zxio cgxw zefv";
+    const mailFrom = process.env.SMTP_FROM || smtpUser;
 
-    await user.update({ password: hashedPassword });
-
-    // Send email with new password
     try {
-      // Create transporter (using Gmail SMTP)
       const transporter = nodemailer.createTransport({
         service: "gmail",
-        auth: {
-          user: "ongogokennedy89@gmail.com", // Your Gmail
-          pass: "mnfj zxio cgxw zefv", // Your Gmail App Password
-        },
+        auth: { user: smtpUser, pass: smtpPass },
       });
-
-      // Email content
-      const mailOptions = {
-        from: "ongogokennedy89@gmail.com", // Your Gmail
-        to: Email,
-        subject: "Password Reset - Mwalimu Hope Foundation Admin Portal",
+      await transporter.sendMail({
+        from: `"Kabi" <${mailFrom}>`,
+        to: email,
+        subject: "Your new Kabi password",
         html: `
-          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
-            <h2 style="color: #333;">Password Reset Request</h2>
-            <p>Hello ${user.full_name},</p>
-            <p>Your password has been reset for the Mwalimu Hope Foundation Admin Portal.</p>
-            <div style="background-color: #f5f5f5; padding: 20px; border-radius: 5px; margin: 20px 0;">
-              <h3 style="color: #666; margin-top: 0;">Your New Login Credentials:</h3>
-              <p><strong>Email:</strong> ${Email}</p>
-              <p><strong>New Password:</strong> <code style="background-color: #e9e9e9; padding: 2px 6px; border-radius: 3px;">${newPassword}</code></p>
+          <div style="font-family: Georgia, serif; max-width: 560px; margin: 0 auto; color: #1c1916;">
+            <h2 style="font-size: 28px; margin: 0 0 12px;">Karibu back to Kabi</h2>
+            <p style="font-family: Arial, sans-serif; color: #3f3a34; line-height: 1.5;">
+              Hello ${user.full_name || "there"}, we reset the password for your Kabi account.
+            </p>
+            <div style="background: #f6f1e8; border-radius: 16px; padding: 18px 20px; margin: 20px 0;">
+              <p style="font-family: Arial, sans-serif; margin: 0 0 8px; color: #8a8175; font-size: 13px;">Sign in with</p>
+              <p style="font-family: Arial, sans-serif; margin: 0 0 6px;"><strong>Email:</strong> ${email}</p>
+              <p style="font-family: Arial, sans-serif; margin: 0;">
+                <strong>New password:</strong>
+                <code style="background: #fff; padding: 4px 8px; border-radius: 8px;">${newPassword}</code>
+              </p>
             </div>
-            <p>Please login with these credentials and change your password immediately for security reasons.</p>
-            <p>If you did not request this password reset, please contact the administrator immediately.</p>
-            <hr style="border: none; border-top: 1px solid #eee; margin: 30px 0;">
-            <p style="color: #666; font-size: 12px;">This is an automated message from Mwalimu Hope Foundation Admin Portal.</p>
+            <p style="font-family: Arial, sans-serif; color: #3f3a34; line-height: 1.5;">
+              Sign in, then change this password in Settings as soon as you can.
+            </p>
+            <p style="font-family: Arial, sans-serif; color: #8a8175; font-size: 12px; margin-top: 28px;">
+              If you did not ask for this, change your password after signing in and tell us.
+            </p>
           </div>
         `,
-      };
-
-      // Send email
-      await transporter.sendMail(mailOptions);
+      });
     } catch (emailError) {
-      // Don't fail the request if email fails, just log it silently
+      console.error("Forgot password email failed:", emailError.message);
+      await user.update({ password: previousHash });
+      return res.status(502).json({
+        success: false,
+        message: "We couldn't send the email right now. Please try again in a moment.",
+      });
     }
 
-    res.status(200).json({
+    return res.status(200).json({
       success: true,
-      message: "Password reset email sent",
+      message: "If an account exists for that email, a new password is on its way.",
     });
   } catch (error) {
     console.error("Error in forgot password:", error);
-    res.status(500).json({
+    return res.status(500).json({
       success: false,
-      error: "Error processing password reset",
+      message: "We couldn't reset that password right now. Please try again.",
     });
   }
 });

@@ -12,7 +12,7 @@ const {
   updateRiderLocation,
   getOrderLiveLocation,
 } = require("../controllers/orderController");
-const { placeShopOrder, listMyOrders, getMyOrder, cancelMyOrder, listShopRiders } = require("../controllers/shopOrderController");
+const { placeShopOrder, placeMultiShopOrders, listMyOrders, getMyOrder, cancelMyOrder, listShopRiders } = require("../controllers/shopOrderController");
 const { ROLES, RIDER_ROLES, ADMIN_ROLES } = require("../utils/roles");
 
 router.use(authenticateUser);
@@ -21,6 +21,7 @@ router.post("/", authorizeRoles([ROLES.CUSTOMER]), createOrder);
 router.get("/", getOrders);
 
 // Customers ordering from a shop on the public site.
+router.post("/shop/batch", authorizeRoles([ROLES.CUSTOMER]), placeMultiShopOrders);
 router.post("/shop", authorizeRoles([ROLES.CUSTOMER]), placeShopOrder);
 router.get("/mine", authorizeRoles([ROLES.CUSTOMER]), listMyOrders);
 router.get("/mine/:id", authorizeRoles([ROLES.CUSTOMER]), getMyOrder);

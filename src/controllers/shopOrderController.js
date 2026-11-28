@@ -5,6 +5,7 @@ const { findShopFor } = require("./shopController");
 
 const MAX_LINES = 30;
 const MAX_QTY = 20;
+const MAX_SHOPS = 8;
 const MAX_ADDRESS = 300;
 const MAX_PLACE = 200;
 const MAX_NOTE = 500;
@@ -84,93 +85,215 @@ const notifyShop = async (shop, order, transaction) => {
   );
 };
 
+const readDelivery = (body) => {
+  const address = text(body.delivery_address, MAX_ADDRESS, "The house or landmark");
+  const place = text(body.delivery_place, MAX_PLACE, "The pin name");
+  const notes = text(body.notes, MAX_NOTE, "The note");
+  const latitude = coordinate(body.delivery_latitude, 90);
+  const longitude = coordinate(body.delivery_longitude, 180);
+  if ((latitude === null) !== (longitude === null)) throw new ValidationError("The delivery pin isn't a valid location.");
+  if (!address && !place) throw new ValidationError("Pin your spot on the map or add your house and landmark.");
+  return { address, place, notes, latitude, longitude };
+};
+
+/** Validates shop + products; returns { shop, items, subtotal }. Does not write. */
+const prepareShopBag = async (shopId, rawItems) => {
+  if (!isUuid(shopId)) throw new ValidationError("Pick a shop to order from.");
+  const lines = readLines(rawItems);
+  const shop = await Shop.findOne({ where: { id: shopId, is_active: true } });
+  if (!shop) throw new ValidationError("This shop isn't taking orders on Kabi right now.", 404);
+
+  const products = await ShopProduct.findAll({
+    where: { id: lines.map((line) => line.product_id), shop_id: shop.id, is_available: true },
+  });
+  const byId = new Map(products.map((product) => [product.id, product]));
+  const unavailable = lines.filter((line) => !byId.has(line.product_id)).map((line) => line.product_id);
+  if (unavailable.length) {
+    throw new ValidationError(
+      unavailable.length === lines.length
+        ? "Nothing in your bag is available any more."
+        : "Some items in your bag are no longer available. We've taken them out.",
+      409,
+      { unavailable, shop_id: shop.id }
+    );
+  }
+
+  const items = lines.map(({ product_id, quantity }) => {
+    const product = byId.get(product_id);
+    const unitPrice = Number(product.price);
+    return {
+      product_id,
+      quantity,
+      name: product.name,
+      unit: product.unit,
+      image: product.images?.[0] ?? product.image_url ?? null,
+      unit_price: unitPrice.toFixed(2),
+      subtotal: (unitPrice * quantity).toFixed(2),
+    };
+  });
+  const subtotal = items.reduce((sum, item) => sum + Number(item.subtotal), 0);
+  return { shop, items, subtotal };
+};
+
+const createPreparedOrder = async ({ customerId, prepared, delivery, note, placeNote, transaction }) => {
+  const { shop, items, subtotal } = prepared;
+  const order = await Order.create(
+    {
+      customer_id: customerId,
+      shop_id: shop.id,
+      subtotal: subtotal.toFixed(2),
+      delivery_fee: "0.00",
+      total: subtotal.toFixed(2),
+      delivery_address: delivery.address || delivery.place,
+      delivery_place: delivery.place || null,
+      delivery_latitude: delivery.latitude,
+      delivery_longitude: delivery.longitude,
+      payment_method: "cash",
+      notes: note || null,
+      status: "pending",
+    },
+    { transaction }
+  );
+  await OrderItem.bulkCreate(
+    items.map((item) => ({ ...item, order_id: order.id })),
+    { transaction }
+  );
+  await OrderStatusEvent.create(
+    {
+      order_id: order.id,
+      changed_by: customerId,
+      old_status: null,
+      new_status: "pending",
+      note: placeNote || "Order placed",
+    },
+    { transaction }
+  );
+  await notifyShop(shop, order, transaction);
+  return { orderId: order.id, shopId: shop.id, subtotal };
+};
+
 /* ---------- Customers ---------- */
 
 const placeShopOrder = async (req, res) => {
   try {
     const body = req.body ?? {};
-    if (!isUuid(body.shop_id)) throw new ValidationError("Pick a shop to order from.");
-    const lines = readLines(body.items);
-    const address = text(body.delivery_address, MAX_ADDRESS, "The house or landmark");
-    const place = text(body.delivery_place, MAX_PLACE, "The pin name");
-    const notes = text(body.notes, MAX_NOTE, "The note");
-    const latitude = coordinate(body.delivery_latitude, 90);
-    const longitude = coordinate(body.delivery_longitude, 180);
-    if ((latitude === null) !== (longitude === null)) throw new ValidationError("The delivery pin isn't a valid location.");
-    if (!address && !place) throw new ValidationError("Pin your spot on the map or add your house and landmark.");
+    const delivery = readDelivery(body);
+    const prepared = await prepareShopBag(body.shop_id, body.items);
 
-    const shop = await Shop.findOne({ where: { id: body.shop_id, is_active: true } });
-    if (!shop) throw new ValidationError("This shop isn't taking orders on Kabi right now.", 404);
+    const created = await sequelize.transaction(async (transaction) =>
+      createPreparedOrder({
+        customerId: req.user.id,
+        prepared,
+        delivery,
+        note: delivery.notes || null,
+        placeNote: "Order placed",
+        transaction,
+      })
+    );
 
-    const products = await ShopProduct.findAll({
-      where: { id: lines.map((line) => line.product_id), shop_id: shop.id, is_available: true },
-    });
-    const byId = new Map(products.map((product) => [product.id, product]));
-    const unavailable = lines.filter((line) => !byId.has(line.product_id)).map((line) => line.product_id);
-    if (unavailable.length) {
+    AuditLog.create({
+      user_id: req.user.id,
+      action: "create_order",
+      details: { order_id: created.orderId, shop_id: created.shopId, total: created.subtotal },
+      ip_address: req.ip,
+    }).catch(() => {});
+
+    const order = await Order.findByPk(created.orderId, { include: customerOrderInclude });
+    return res.status(201).json({ success: true, data: order, message: "Order placed" });
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
+/**
+ * Multi-shop checkout: one bag → one order per shop in a single transaction.
+ * Each shop only sees its own order and gets its own notification.
+ */
+const placeMultiShopOrders = async (req, res) => {
+  try {
+    const body = req.body ?? {};
+    const delivery = readDelivery(body);
+    const shopsPayload = Array.isArray(body.shops) ? body.shops : null;
+    if (!shopsPayload?.length) throw new ValidationError("Your bag is empty.");
+    if (shopsPayload.length > MAX_SHOPS) {
+      throw new ValidationError(`You can order from at most ${MAX_SHOPS} shops at once.`);
+    }
+
+    const seen = new Set();
+    const preparedList = [];
+    const unavailableAll = [];
+
+    for (const entry of shopsPayload) {
+      if (!isUuid(entry?.shop_id)) throw new ValidationError("Pick a shop to order from.");
+      if (seen.has(entry.shop_id)) throw new ValidationError("Each shop can only appear once in a multi-shop order.");
+      seen.add(entry.shop_id);
+      try {
+        preparedList.push(await prepareShopBag(entry.shop_id, entry.items));
+      } catch (error) {
+        if (error instanceof ValidationError && error.status === 409 && Array.isArray(error.extra?.unavailable)) {
+          unavailableAll.push(...error.extra.unavailable);
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    if (unavailableAll.length) {
       throw new ValidationError(
-        unavailable.length === lines.length
+        preparedList.length === 0
           ? "Nothing in your bag is available any more."
           : "Some items in your bag are no longer available. We've taken them out.",
         409,
-        { unavailable }
+        { unavailable: [...new Set(unavailableAll)] }
       );
     }
+    if (!preparedList.length) throw new ValidationError("Your bag is empty.");
 
-    const items = lines.map(({ product_id, quantity }) => {
-      const product = byId.get(product_id);
-      const unitPrice = Number(product.price);
-      return {
-        product_id,
-        quantity,
-        name: product.name,
-        unit: product.unit,
-        image: product.images?.[0] ?? product.image_url ?? null,
-        unit_price: unitPrice.toFixed(2),
-        subtotal: (unitPrice * quantity).toFixed(2),
-      };
-    });
-    const subtotal = items.reduce((sum, item) => sum + Number(item.subtotal), 0);
+    const multi = preparedList.length > 1;
+    const noteBase = delivery.notes || "";
+    const multiTag = multi ? `Multi-shop checkout · ${preparedList.length} shops` : "";
+    const combinedNote = [noteBase, multiTag].filter(Boolean).join("\n").slice(0, MAX_NOTE) || null;
 
-    const orderId = await sequelize.transaction(async (transaction) => {
-      const order = await Order.create(
-        {
-          customer_id: req.user.id,
-          shop_id: shop.id,
-          subtotal: subtotal.toFixed(2),
-          delivery_fee: "0.00",
-          total: subtotal.toFixed(2),
-          delivery_address: address || place,
-          delivery_place: place || null,
-          delivery_latitude: latitude,
-          delivery_longitude: longitude,
-          payment_method: "cash",
-          notes: notes || null,
-          status: "pending",
-        },
-        { transaction }
-      );
-      await OrderItem.bulkCreate(
-        items.map((item) => ({ ...item, order_id: order.id })),
-        { transaction }
-      );
-      await OrderStatusEvent.create(
-        { order_id: order.id, changed_by: req.user.id, old_status: null, new_status: "pending", note: "Order placed" },
-        { transaction }
-      );
-      await notifyShop(shop, order, transaction);
-      return order.id;
+    const createdList = await sequelize.transaction(async (transaction) => {
+      const results = [];
+      for (const prepared of preparedList) {
+        results.push(
+          await createPreparedOrder({
+            customerId: req.user.id,
+            prepared,
+            delivery,
+            note: combinedNote,
+            placeNote: multi ? `Order placed · part of a ${preparedList.length}-shop checkout` : "Order placed",
+            transaction,
+          })
+        );
+      }
+      return results;
     });
 
     AuditLog.create({
       user_id: req.user.id,
       action: "create_order",
-      details: { order_id: orderId, shop_id: shop.id, total: subtotal },
+      details: {
+        multi_shop: multi,
+        order_ids: createdList.map((row) => row.orderId),
+        shop_ids: createdList.map((row) => row.shopId),
+        totals: createdList.map((row) => row.subtotal),
+      },
       ip_address: req.ip,
     }).catch(() => {});
 
-    const order = await Order.findByPk(orderId, { include: customerOrderInclude });
-    return res.status(201).json({ success: true, data: order, message: "Order placed" });
+    const orders = await Order.findAll({
+      where: { id: createdList.map((row) => row.orderId) },
+      include: customerOrderInclude,
+      order: [["createdAt", "ASC"]],
+    });
+
+    return res.status(201).json({
+      success: true,
+      data: { orders, count: orders.length },
+      message: orders.length === 1 ? "Order placed" : `${orders.length} orders placed`,
+    });
   } catch (error) {
     return sendError(res, error);
   }
@@ -274,4 +397,4 @@ const listShopRiders = async (req, res) => {
   }
 };
 
-module.exports = { placeShopOrder, listMyOrders, getMyOrder, cancelMyOrder, listShopRiders };
+module.exports = { placeShopOrder, placeMultiShopOrders, listMyOrders, getMyOrder, cancelMyOrder, listShopRiders };

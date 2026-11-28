@@ -412,15 +412,29 @@ const changePassword = async (req, res) => {
     if (!canManageUser(req.user, user)) {
       return res.status(403).json({ success: false, message: "Forbidden" });
     }
-    const { currentPassword, newPassword } = req.body;
-    if (!newPassword || String(newPassword).length < 6) {
+    const currentPassword = String(req.body.currentPassword || "");
+    const next = String(req.body.newPassword || "");
+    const confirm = req.body.confirmPassword;
+    if (next.length < 6) {
       return res.status(400).json({ success: false, message: "New password must be at least 6 characters" });
     }
+    if (!/[A-Za-z]/.test(next) || !/\d/.test(next)) {
+      return res.status(400).json({ success: false, message: "New password must include a letter and a number" });
+    }
+    if (confirm !== undefined && String(confirm) !== next) {
+      return res.status(400).json({ success: false, message: "New password and confirmation do not match" });
+    }
     if (req.user.id === user.id) {
+      if (!currentPassword) {
+        return res.status(400).json({ success: false, message: "Enter your current password" });
+      }
       const ok = await bcrypt.compare(currentPassword, user.password);
       if (!ok) return res.status(401).json({ success: false, message: "Current password is incorrect" });
+      if (await bcrypt.compare(next, user.password)) {
+        return res.status(400).json({ success: false, message: "New password must be different from your current password" });
+      }
     }
-    const hashed = await bcrypt.hash(newPassword, 10);
+    const hashed = await bcrypt.hash(next, 10);
     await user.update({ password: hashed });
     return res.status(200).json({ success: true, message: "Password changed successfully" });
   } catch (error) {
