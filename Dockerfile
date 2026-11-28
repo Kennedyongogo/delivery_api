@@ -1,4 +1,6 @@
-FROM node:lts-slim
+# Pin Node 20: node:lts-slim (24+) breaks jsonwebtoken → jwa → buffer-equal-constant-time
+# (TypeError: Cannot read properties of undefined (reading 'prototype') on SlowBuffer).
+FROM node:20-slim
 
 WORKDIR /usr/src/app
 
